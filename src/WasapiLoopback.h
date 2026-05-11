@@ -7,17 +7,23 @@
 // Usage from the streaming thread:
 //   WasapiLoopback cap;
 //   cap.Start();                          // picks current default render device
-//   WAVEFORMATEX* wf = cap.MixFormat();   // float/int PCM, device's native rate
+//   const WAVEFORMATEX* wf = cap.OutputFormat();   // 16-bit PCM, device's native rate/channels
 //   ...
 //   cap.ReadFrames(dst, maxFrames, &framesWritten);  // never blocks long; pads silence
 //   cap.Stop();
 //
-// The wrapper:
-//   * opens the default render endpoint in loopback+shared mode,
-//   * keeps a "clock" so callers always get a continuous stream (it manufactures
-//     silence when nothing is playing, which WASAPI signals as silent packets or
-//     simply by giving you nothing),
-//   * notices when the default render device changes and transparently re-opens it.
+// Internals:
+//   * opens the default render endpoint in loopback + shared mode;
+//   * a dedicated "pump" thread (MMCSS, audio-class priority) continuously drains
+//     the WASAPI capture buffer into an in-memory ring, so even if the consumer
+//     stalls for a long time we don't overrun the WASAPI buffer and lose audio —
+//     the ring just grows (up to a generous cap) and is drained when the consumer
+//     comes back;
+//   * ReadFrames keeps a QPC clock so the consumer always gets a continuous
+//     stream (it synthesises silence while nothing is playing — WASAPI loopback
+//     delivers nothing when the engine is idle);
+//   * an IMMNotificationClient notices default-render-device changes and the pump
+//     thread transparently re-opens the new endpoint.
 #pragma once
 
 #include <windows.h>
@@ -25,6 +31,7 @@
 #include <audioclient.h>
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 class WasapiLoopback {
@@ -35,27 +42,38 @@ public:
     WasapiLoopback(const WasapiLoopback&) = delete;
     WasapiLoopback& operator=(const WasapiLoopback&) = delete;
 
-    // Opens the current default render endpoint and starts capture.
-    // Must be called from a thread that has CoInitializeEx'd (MTA is fine).
+    // Opens the current default render endpoint, starts capture, and launches the
+    // pump thread. Idempotent. Call from a thread that has CoInitializeEx'd.
     HRESULT Start();
     void    Stop();
 
-    // The format we are handing back to callers: always 16-bit signed PCM,
-    // with the channel count / sample rate of the render device's mix format.
-    // Valid only between Start() and Stop(). Caller must NOT free it.
+    // Restart the output clock at "now" and drop any audio captured before this
+    // point. Call when streaming actually begins (Start() may have run earlier,
+    // e.g. during media-type negotiation), so the timeline starts at zero cleanly.
+    void    ResetClock();
+
+    // The format we hand back to callers: always 16-bit signed PCM, with the
+    // channel count / sample rate of the render device's mix format. Valid only
+    // between Start() and Stop(). Caller must NOT free it.
     const WAVEFORMATEX* OutputFormat() const { return mOutFormat; }
 
-    // Fills up to maxFrames frames of interleaved 16-bit PCM into dst.
-    // Always writes exactly the number of frames that "should" have elapsed since
-    // the previous call (capped at maxFrames), padding with silence as needed, so
-    // the produced timeline is continuous. Returns the frame count via outFrames.
+    // Fills up to maxFrames frames of interleaved 16-bit PCM into dst. Always
+    // writes exactly the number of frames that "should" have elapsed since the
+    // previous call (capped at maxFrames), padding with silence as needed, so the
+    // produced timeline is continuous. Returns the frame count via outFrames.
     HRESULT ReadFrames(BYTE* dst, UINT32 maxFrames, UINT32* outFrames);
 
+    // Returns (and clears) whether the audio source was disrupted since the last
+    // call — a WASAPI capture-buffer overrun, a default-device switch, or the ring
+    // backlog being capped. Callers can flag the next media sample as a
+    // discontinuity so the consumer resyncs cleanly instead of fighting it.
+    bool    TakeDiscontinuity();
+
 private:
-    HRESULT OpenDefaultDevice();
+    HRESULT OpenDefaultDevice();           // (re)opens mDevice/mClient/mCapture; clears mRing
     void    CloseDevice();
-    void    PumpDeviceIntoRing();          // drain WASAPI -> mRing
-    UINT32  RingCount() const { return (UINT32)(mRing.size() / mBytesPerFrame); }
+    void    PumpDeviceIntoRing();          // drain WASAPI -> mRing (called under mLock)
+    void    PumpLoop();                    // the dedicated capture thread
 
     // --- COM objects (recreated on device switch) ---
     IMMDeviceEnumerator* mEnum       = nullptr;
@@ -64,7 +82,6 @@ private:
     IAudioCaptureClient* mCapture    = nullptr;
     WAVEFORMATEX*        mMixFormat  = nullptr;   // device mix format (CoTaskMem)
     bool                 mMixIsFloat = false;
-    UINT32               mMixBytesPerFrame = 0;
 
     // --- format we expose (owned by us) ---
     WAVEFORMATEX         mOutFormatStorage{};
@@ -73,11 +90,11 @@ private:
     UINT32               mSampleRate = 0;
     UINT32               mChannels = 0;
 
-    // --- conversion / buffering ---
-    std::vector<BYTE>    mRing;                    // already-converted 16-bit PCM
-    std::vector<BYTE>    mScratch;                 // raw bytes from WASAPI
+    // --- conversion / buffering (guarded by mLock) ---
+    std::vector<BYTE>    mRing;                    // already-converted 16-bit PCM, FIFO
+    bool                 mDiscontinuity = false;
 
-    // --- clock: how many output frames we have ever handed out ---
+    // --- output clock (touched only by ReadFrames, i.e. the streaming thread) ---
     LONGLONG             mFramesEmitted = 0;
     LARGE_INTEGER        mQpcFreq{};
     LONGLONG             mStartQpc = 0;
@@ -86,6 +103,10 @@ private:
     struct NotifyClient;                            // defined in .cpp
     NotifyClient*        mNotify = nullptr;
     std::atomic<bool>    mDeviceChanged{false};
+
+    // --- pump thread ---
+    std::thread          mPumpThread;
+    std::atomic<bool>    mPumpRun{false};
 
     std::mutex           mLock;
     bool                 mRunning = false;

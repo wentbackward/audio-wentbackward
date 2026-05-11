@@ -4,15 +4,23 @@
 #include "WasapiLoopback.h"
 
 #include <mmreg.h>
+#include <avrt.h>            // AvSetMmThreadCharacteristics (MMCSS) for the pump thread
 #include <math.h>
 #include <algorithm>
 
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "avrt.lib")
 
 namespace {
 
-constexpr REFERENCE_TIME kBufferDurationHns = 2000000;   // 200 ms WASAPI buffer
-constexpr int            kPumpSliceMs       = 3;         // how long we nap when ahead of the clock
+// 1 s WASAPI capture buffer. A dedicated pump thread (see PumpLoop) drains it
+// every ~10 ms under MMCSS priority, so this is enormous headroom — it only
+// matters if the *pump thread itself* gets starved, which MMCSS makes unlikely.
+constexpr REFERENCE_TIME kBufferDurationHns = 10000000;
+
+constexpr int    kPumpIntervalMs = 10;       // how often the pump thread drains WASAPI
+constexpr int    kPumpSliceMs    = 3;        // how long ReadFrames naps when ahead of the clock
+constexpr UINT32 kRingCapSeconds = 5;        // drop oldest if the consumer falls this far behind
 
 // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, declared locally to avoid pulling in <ksmedia.h>.
 const GUID kSubtypeIeeeFloat =
@@ -40,12 +48,11 @@ inline int16_t FloatToS16(float s) {
 
 // --------------------------------------------------------------------------
 // Minimal IMMNotificationClient: flips a flag when the default render device
-// changes, so the capture side can re-open it on the next ReadFrames().
+// changes, so the pump thread re-opens it on its next tick.
 // --------------------------------------------------------------------------
 struct WasapiLoopback::NotifyClient : public IMMNotificationClient {
     explicit NotifyClient(std::atomic<bool>* flag) : mFlag(flag) {}
 
-    // IUnknown
     ULONG STDMETHODCALLTYPE AddRef()  override { return InterlockedIncrement(&mRef); }
     ULONG STDMETHODCALLTYPE Release() override {
         ULONG r = InterlockedDecrement(&mRef);
@@ -61,8 +68,6 @@ struct WasapiLoopback::NotifyClient : public IMMNotificationClient {
         *ppv = nullptr;
         return E_NOINTERFACE;
     }
-
-    // IMMNotificationClient
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
         if (flow == eRender && (role == eConsole || role == eMultimedia))
             mFlag->store(true);
@@ -102,11 +107,19 @@ HRESULT WasapiLoopback::Start() {
     mStartQpc      = now.QuadPart;
     mFramesEmitted = 0;
     mDeviceChanged.store(false);
+    mDiscontinuity = false;
     mRunning       = true;
+
+    mPumpRun.store(true);
+    mPumpThread = std::thread(&WasapiLoopback::PumpLoop, this);
     return S_OK;
 }
 
 void WasapiLoopback::Stop() {
+    // Stop and join the pump thread WITHOUT holding mLock — it needs mLock to run.
+    mPumpRun.store(false);
+    if (mPumpThread.joinable()) mPumpThread.join();
+
     std::lock_guard<std::mutex> guard(mLock);
     if (!mRunning && !mEnum) return;
     CloseDevice();
@@ -116,7 +129,7 @@ void WasapiLoopback::Stop() {
         mEnum = nullptr;
     }
     if (mNotify) { mNotify->Release(); mNotify = nullptr; }
-    mRunning = false;
+    mRunning   = false;
     mOutFormat = nullptr;
 }
 
@@ -132,9 +145,7 @@ HRESULT WasapiLoopback::OpenDefaultDevice() {
 
     hr = mClient->GetMixFormat(&mMixFormat);
     if (FAILED(hr)) return hr;
-
-    mMixIsFloat       = IsFloatFormat(mMixFormat);
-    mMixBytesPerFrame = mMixFormat->nBlockAlign;
+    mMixIsFloat = IsFloatFormat(mMixFormat);
 
     hr = mClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
                              AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -159,10 +170,8 @@ HRESULT WasapiLoopback::OpenDefaultDevice() {
     mBytesPerFrame = o.nBlockAlign;
 
     mRing.clear();
-    mScratch.clear();
 
-    hr = mClient->Start();
-    return hr;
+    return mClient->Start();
 }
 
 void WasapiLoopback::CloseDevice() {
@@ -173,6 +182,7 @@ void WasapiLoopback::CloseDevice() {
     if (mMixFormat) { CoTaskMemFree(mMixFormat); mMixFormat = nullptr; }
 }
 
+// Drain everything WASAPI has for us into mRing. Caller holds mLock.
 void WasapiLoopback::PumpDeviceIntoRing() {
     if (!mCapture) return;
 
@@ -187,9 +197,12 @@ void WasapiLoopback::PumpDeviceIntoRing() {
             break;
         }
 
-        const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+        if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)
+            mDiscontinuity = true;                       // we got starved -> lost some audio
+
+        const bool   silent   = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
         const size_t outBytes = static_cast<size_t>(avail) * mBytesPerFrame;
-        const size_t base = mRing.size();
+        const size_t base     = mRing.size();
         mRing.resize(base + outBytes);
         int16_t* dst = reinterpret_cast<int16_t*>(mRing.data() + base);
         const size_t samples = static_cast<size_t>(avail) * mChannels;
@@ -205,7 +218,7 @@ void WasapiLoopback::PumpDeviceIntoRing() {
             const int32_t* src = reinterpret_cast<const int32_t*>(data);
             for (size_t i = 0; i < samples; ++i) dst[i] = static_cast<int16_t>(src[i] >> 16);
         } else {
-            // Unusual mix format (e.g. 24-bit) — emit silence rather than noise.
+            // Unusual mix format (e.g. 24-bit packed) — emit silence rather than noise.
             memset(dst, 0, outBytes);
         }
 
@@ -213,54 +226,96 @@ void WasapiLoopback::PumpDeviceIntoRing() {
     }
 }
 
+// Dedicated capture thread: keep WASAPI drained into mRing no matter how slowly
+// (or quickly) the consumer is calling ReadFrames, and handle device switches.
+void WasapiLoopback::PumpLoop() {
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(hrCo) || hrCo == RPC_E_CHANGED_MODE;
+
+    DWORD  mmTask = 0;
+    HANDLE mmcss  = AvSetMmThreadCharacteristicsW(L"Capture", &mmTask);   // NULL on failure -> normal priority
+
+    while (mPumpRun.load()) {
+        {
+            std::lock_guard<std::mutex> guard(mLock);
+
+            if (mDeviceChanged.exchange(false)) {
+                CloseDevice();
+                mRing.clear();                                    // discard the old device's tail
+                if (FAILED(OpenDefaultDevice())) CloseDevice();   // retry next tick, meanwhile silence
+                mDiscontinuity = true;                            // switching the source is a discontinuity
+            }
+
+            PumpDeviceIntoRing();
+
+            // Last resort: if the consumer is hopelessly behind, drop the oldest
+            // audio so the ring (and our memory use) can't grow without bound.
+            if (mBytesPerFrame) {
+                const size_t cap = static_cast<size_t>(mSampleRate) * kRingCapSeconds * mBytesPerFrame;
+                if (mRing.size() > cap) {
+                    const size_t keep = (mSampleRate / 5) * mBytesPerFrame;      // keep ~200 ms
+                    mRing.erase(mRing.begin(), mRing.end() - keep);
+                    mDiscontinuity = true;
+                }
+            }
+        }
+        Sleep(kPumpIntervalMs);
+    }
+
+    if (mmcss)   AvRevertMmThreadCharacteristics(mmcss);
+    if (comInit) CoUninitialize();
+}
+
 HRESULT WasapiLoopback::ReadFrames(BYTE* dst, UINT32 maxFrames, UINT32* outFrames) {
-    std::lock_guard<std::mutex> guard(mLock);
     if (outFrames) *outFrames = 0;
     if (!mRunning || maxFrames == 0) return E_FAIL;
 
-    if (mDeviceChanged.exchange(false)) {
-        CloseDevice();
-        if (FAILED(OpenDefaultDevice())) {
-            CloseDevice();   // keep mEnum/mNotify; we'll retry next call, meanwhile emit silence
-        }
-    }
-
-    // How many output frames the timeline says we owe the caller by now.
+    // How many output frames the timeline says we owe the caller by now. (mStartQpc /
+    // mSampleRate / mFramesEmitted are only touched by this — the streaming — thread,
+    // bar a benign rate update on a device switch, so no lock needed for the maths.)
     auto framesDue = [&]() -> LONGLONG {
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
-        LONGLONG elapsed = ((now.QuadPart - mStartQpc) * (LONGLONG)mSampleRate) / mQpcFreq.QuadPart;
+        const LONGLONG elapsed = ((now.QuadPart - mStartQpc) * static_cast<LONGLONG>(mSampleRate)) / mQpcFreq.QuadPart;
         return elapsed - mFramesEmitted;
     };
 
     LONGLONG want = framesDue();
-    const LONGLONG minChunk = mSampleRate / 100;          // ~10 ms
-    while (want < minChunk && want < (LONGLONG)maxFrames) {
-        Sleep(kPumpSliceMs);
+    const LONGLONG minChunk = mSampleRate / 100;          // ~10 ms — don't return tiny chunks / spin
+    while (want < minChunk && want < static_cast<LONGLONG>(maxFrames)) {
+        Sleep(kPumpSliceMs);                              // not holding mLock here, so the pump keeps running
         want = framesDue();
     }
-    if (want > (LONGLONG)maxFrames) want = maxFrames;
+    if (want > static_cast<LONGLONG>(maxFrames)) want = maxFrames;
     if (want <= 0) want = 1;
-
-    PumpDeviceIntoRing();
 
     const UINT32 wantFrames = static_cast<UINT32>(want);
     const size_t wantBytes  = static_cast<size_t>(wantFrames) * mBytesPerFrame;
-    const size_t haveBytes  = mClient ? std::min<size_t>(mRing.size(), wantBytes) : 0;
 
-    if (haveBytes) memcpy(dst, mRing.data(), haveBytes);
-    if (haveBytes < wantBytes) memset(dst + haveBytes, 0, wantBytes - haveBytes);
-
-    if (haveBytes) mRing.erase(mRing.begin(), mRing.begin() + haveBytes);
-
-    // If we are hopelessly behind (>1 s of unconsumed audio), drop the oldest
-    // so we don't lag forever; keep ~200 ms of headroom.
-    const size_t cap = static_cast<size_t>(mSampleRate) * mBytesPerFrame;       // 1 s
-    if (mRing.size() > cap) {
-        const size_t keep = (mSampleRate / 5) * mBytesPerFrame;                 // 200 ms
-        mRing.erase(mRing.begin(), mRing.end() - keep);
+    {
+        std::lock_guard<std::mutex> guard(mLock);
+        const size_t haveBytes = std::min<size_t>(mRing.size(), wantBytes);
+        if (haveBytes)            memcpy(dst, mRing.data(), haveBytes);
+        if (haveBytes < wantBytes) memset(dst + haveBytes, 0, wantBytes - haveBytes);
+        if (haveBytes)            mRing.erase(mRing.begin(), mRing.begin() + haveBytes);
     }
 
     mFramesEmitted += wantFrames;
     if (outFrames) *outFrames = wantFrames;
     return S_OK;
+}
+
+void WasapiLoopback::ResetClock() {
+    std::lock_guard<std::mutex> guard(mLock);
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    mStartQpc      = now.QuadPart;
+    mFramesEmitted = 0;
+    mRing.clear();
+    mDiscontinuity = false;
+}
+
+bool WasapiLoopback::TakeDiscontinuity() {
+    std::lock_guard<std::mutex> guard(mLock);
+    const bool d = mDiscontinuity;
+    mDiscontinuity = false;
+    return d;
 }

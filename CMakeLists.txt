@@ -59,6 +59,7 @@ target_link_libraries(audio_wentbackward PRIVATE
     strmbase
     strmiids        # DirectShow GUIDs (CLSID_FilterMapper2, MEDIATYPE_Audio, ...)
     winmm           # timeGetTime used by the base classes
+    avrt            # AvSetMmThreadCharacteristics (MMCSS scheduling)
     ole32 oleaut32 uuid user32 gdi32 advapi32)
 target_compile_definitions(audio_wentbackward PRIVATE
     _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0601 WINVER=0x0601)

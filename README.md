@@ -4,6 +4,12 @@ A tiny Windows **virtual audio capture device** that records *whatever is playin
 on the current default output device* — the "what you hear" / "stereo mix" idea,
 but built specifically so command‑line tools like **ffmpeg** can grab it.
 
+**Why it exists:** it *follows the default output device*. Switch your default
+playback device mid‑capture — headphones to speakers, HDMI to USB DAC, whatever —
+and the recording just keeps going: the filter watches for the change and
+transparently re‑opens the new endpoint. That's the thing other approaches
+(sound‑card "Stereo Mix" inputs, a hard‑wired loopback target) tend to break on.
+
 It is **not** a kernel driver. It's a user‑mode DirectShow capture source filter
 (a COM DLL, `audio_wentbackward.dll`). Under the hood it uses **WASAPI loopback
 capture** on the default render endpoint — the same mechanism Audacity's "Windows
@@ -221,6 +227,46 @@ What the less‑obvious bits do:
 * `.mkv` container — tolerant of the slightly irregular timing of live capture;
   remux to `.mp4` afterward if you need that (`ffmpeg -i recording.mkv -c copy out.mp4`).
 
+### Stuttering / "pulsing" audio under heavy load (games, alt-tab, etc.)
+
+Two different things can cause this:
+
+**1. The capture thread gets starved of CPU** (heavy game/GPU/encoder load). The
+filter handles this itself: a dedicated **pump thread** running under **MMCSS**
+(the audio-class scheduler) keeps the WASAPI capture buffer drained into a large
+in-memory ring, so even long scheduling gaps don't lose audio — when the consumer
+catches up, the backlog is delivered with continuous timestamps.
+
+**2. The *consumer* stalls** (the usual one when you alt-tab) — most often
+`ddagrab` losing its Desktop-Duplication surface during a fullscreen↔windowed
+transition and having to re-acquire it, or the video encoder falling behind on
+busy-desktop content; either way the muxer back-pressures and stops draining
+audio. The pump thread keeps capturing into the ring regardless, so nothing is
+*lost*, but ffmpeg still has to reconcile the backlog when it un-stalls. Fixes,
+roughly in order of effectiveness:
+
+* **Run the game in borderless-windowed, not exclusive fullscreen.** This is the
+  big one for the alt-tab case: no display mode switch when you tab away → DWM
+  stays composited → `ddagrab` never loses its surface → no stall.
+* **`-max_interleave_delta 0`** — tell the muxer to write audio as it arrives
+  instead of buffering it waiting for video, so a video stall can't back audio up.
+* **Split audio and video.** With `-use_wallclock_as_timestamps` both get
+  wall-clock PTS independently, so they still line up with everything else; record
+  the audio with one ffmpeg process (`-f dshow -i "audio=Audio Wentbackward"
+  audio.m4a`) and the screen with another — a video stall then physically can't
+  touch the audio. (If you're already aligning multiple sources by the system
+  clock, this is arguably the natural shape anyway.)
+* **Drop `-use_wallclock_as_timestamps 1`** *if you can* — this filter produces
+  clean monotonic timestamps already, and overriding them with "wall clock when
+  ffmpeg got the packet" turns any delivery jitter into timestamp jitter that
+  `aresample=async` then audibly fights. (But if you need wall-clock PTS to sync
+  with external event logs, keystroke capture, etc., keep it and use the options
+  above instead.)
+* Reduce the video load so the encoder can't fall behind: `framerate=30`→`24`/`20`,
+  `vpp_qsv=w=1920`→`w=1280`, or add `-async_depth 4` to `h264_qsv`.
+* The filter flags media samples as discontinuous after a WASAPI overrun, a
+  device switch, or a ring overflow, so `aresample=async` can resync cleanly.
+
 It also just works in OBS ("Audio Input Capture" → *Audio Wentbackward*), VLC
 (`dshow://`), GraphEdit, etc.
 
@@ -229,15 +275,17 @@ It also just works in OBS ("Audio Input Capture" → *Audio Wentbackward*), VLC
 ## How it works (short version)
 
 * `WasapiLoopback` opens the default render endpoint with
-  `AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_SHAREMODE_SHARED`, reads the mix
-  format, converts every packet to 16‑bit PCM (same sample rate / channel
-  count), and buffers it.
-* WASAPI loopback delivers **nothing** while the system is silent, so the reader
-  keeps a QPC‑based clock and manufactures silence to keep the stream
-  continuous (otherwise ffmpeg's audio would freeze the moment nothing's
-  playing).
+  `AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_SHAREMODE_SHARED`. A dedicated **pump
+  thread** (MMCSS, audio-class priority) drains the WASAPI capture buffer every
+  ~10 ms into an in-memory ring, converting to 16‑bit PCM (device's native rate /
+  channel count) on the way — so a slow or stalled consumer never overruns the
+  WASAPI buffer; the ring just grows (up to a 5 s cap) and is drained when the
+  consumer comes back.
+* WASAPI loopback delivers **nothing** while the system is silent, so `ReadFrames`
+  keeps a QPC‑based clock and manufactures silence to keep the stream continuous
+  (otherwise ffmpeg's audio would freeze the moment nothing's playing).
 * It registers an `IMMNotificationClient`; if you change the default playback
-  device, it transparently re‑opens the new one on the next read.
+  device, the pump thread transparently re‑opens the new one.
 * `LoopbackFilter` / `LoopbackStream` is a textbook `CSource` / `CSourceStream`
   push source: one output pin, `MEDIATYPE_Audio` / `MEDIASUBTYPE_PCM`, samples
   time‑stamped off a running frame counter.

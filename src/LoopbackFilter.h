@@ -54,6 +54,7 @@ private:
 
     WasapiLoopback  mCap;
     bool            mComInited   = false;
+    HANDLE          mMmcssHandle = nullptr;   // AvSetMmThreadCharacteristics handle (MMCSS)
     REFERENCE_TIME  mSampleTime  = 0;     // running media timeline (100 ns units)
     CCritSec        mLock;
 };

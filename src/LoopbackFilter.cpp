@@ -5,9 +5,11 @@
 #include "guids.h"
 
 #include <mmreg.h>
+#include <avrt.h>            // AvSetMmThreadCharacteristics (MMCSS)
 #include <algorithm>
 
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "avrt.lib")
 
 // These normally come from <ks.h>/<ksproxy.h>; define them if streams.h didn't.
 #ifndef KSPROPERTY_SUPPORT_GET
@@ -134,9 +136,17 @@ HRESULT LoopbackStream::OnThreadCreate() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     mComInited = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
 
+    // Have MMCSS schedule this thread like an audio capture thread so heavy GPU /
+    // game load can't starve it long enough to overrun the WASAPI capture buffer
+    // (which would surface as periodic dropouts / ~few-Hz "pulsing"). NULL on
+    // failure is fine — we just run at normal priority.
+    DWORD mmcssTask = 0;
+    mMmcssHandle = AvSetMmThreadCharacteristicsW(L"Capture", &mmcssTask);
+
     CAutoLock lock(&mLock);
     mSampleTime = 0;
     EnsureCaptureStarted();          // if this fails we still run, emitting silence
+    mCap.ResetClock();               // start the timeline at "now" (Start() may have run earlier)
     return S_OK;
 }
 
@@ -145,6 +155,7 @@ HRESULT LoopbackStream::OnThreadDestroy() {
         CAutoLock lock(&mLock);
         mCap.Stop();
     }
+    if (mMmcssHandle) { AvRevertMmThreadCharacteristics(mMmcssHandle); mMmcssHandle = nullptr; }
     if (mComInited) { CoUninitialize(); mComInited = false; }
     return S_OK;
 }
@@ -182,7 +193,7 @@ HRESULT LoopbackStream::FillBuffer(IMediaSample* pSample) {
     mSampleTime = stop;
     pSample->SetTime(&start, &stop);
     pSample->SetSyncPoint(TRUE);
-    pSample->SetDiscontinuity(FALSE);
+    pSample->SetDiscontinuity(mCap.TakeDiscontinuity() ? TRUE : FALSE);
     return S_OK;
 }
 
