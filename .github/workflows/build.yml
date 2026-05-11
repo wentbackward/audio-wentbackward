@@ -1,0 +1,64 @@
+# Builds audio_wentbackward.dll on Windows; on a v* tag, packages a release zip
+# (DLL + install.ps1 + uninstall.ps1 + README + LICENSE) and attaches it to a
+# GitHub Release. Pushes/PRs to main just build (smoke test).
+name: build
+
+on:
+  push:
+    branches: [ main ]
+    tags:     [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # needed by the release step on tags
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch DirectShow base classes
+        run: powershell -ExecutionPolicy Bypass -File bootstrap.ps1
+
+      - name: Configure (x64)
+        run: cmake -S . -B build -A x64
+
+      - name: Build (Release)
+        run: cmake --build build --config Release
+
+      - name: Smoke test (loopback_probe)
+        # The DLL-load probe needs an audio render endpoint; the CI runner may
+        # not have one, so don't fail the build on it — just record the output.
+        run: .\build\Release\loopback_probe.exe .\build\Release\audio_wentbackward.dll
+        continue-on-error: true
+
+      - name: Stage release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build\Release\audio_wentbackward.dll dist\
+          Copy-Item install.ps1   dist\
+          Copy-Item uninstall.ps1 dist\
+          Copy-Item README.md     dist\
+          Copy-Item LICENSE       dist\
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio_wentbackward-win64-${{ github.sha }}
+          path: dist/
+
+      - name: Package release zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: Compress-Archive -Path dist\* -DestinationPath "audio_wentbackward-${{ github.ref_name }}-win64.zip"
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: audio_wentbackward-${{ github.ref_name }}-win64.zip
+          generate_release_notes: true

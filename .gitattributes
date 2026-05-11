@@ -1,0 +1,15 @@
+# Store and check out text files with LF endings on every platform. Everything
+# we ship — MSVC, PowerShell, CMake, ffmpeg recipes in the README — handles LF
+# fine on Windows, and this avoids the CRLF/LF churn (and Git's "LF will be
+# replaced by CRLF" warnings) that core.autocrlf otherwise produces.
+* text=auto eol=lf
+
+# Belt-and-suspenders: never touch these.
+*.dll binary
+*.exe binary
+*.lib binary
+*.pdb binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.zip binary
