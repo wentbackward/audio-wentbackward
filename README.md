@@ -250,12 +250,13 @@ roughly in order of effectiveness:
   stays composited → `ddagrab` never loses its surface → no stall.
 * **`-max_interleave_delta 0`** — tell the muxer to write audio as it arrives
   instead of buffering it waiting for video, so a video stall can't back audio up.
-* **Split audio and video.** With `-use_wallclock_as_timestamps` both get
-  wall-clock PTS independently, so they still line up with everything else; record
-  the audio with one ffmpeg process (`-f dshow -i "audio=Audio Wentbackward"
-  audio.m4a`) and the screen with another — a video stall then physically can't
-  touch the audio. (If you're already aligning multiple sources by the system
-  clock, this is arguably the natural shape anyway.)
+* **Split audio and video into separate ffmpeg processes** — record the audio
+  with one (`-f dshow -i "audio=Audio Wentbackward" audio.m4a`) and the screen
+  with another; a video stall then physically can't touch the audio file. *Caveat
+  (untested):* this only buys you cross-process alignment if both land on the same
+  clock — `-use_wallclock_as_timestamps` gives the audio `av_gettime()` PTS, but
+  `ddagrab` is a `-filter_complex` source (not an `-i` input), so you'd need to
+  confirm its frame timestamps are on that same clock. See the Design notes.
 * **Drop `-use_wallclock_as_timestamps 1`** *if you can* — this filter produces
   clean monotonic timestamps already, and overriding them with "wall clock when
   ffmpeg got the packet" turns any delivery jitter into timestamp jitter that
@@ -292,6 +293,48 @@ It also just works in OBS ("Audio Input Capture" → *Audio Wentbackward*), VLC
 * `dll.cpp` registers the filter under `CLSID_AudioInputDeviceCategory` via
   `IFilterMapper2::RegisterFilter`, which is what makes it show up in
   `ffmpeg -f dshow -list_devices`.
+
+## Design notes — what this is (and isn't) for
+
+This exists to **capture AI training data** — desktop audio + screen + input /
+event streams that all need to sit on one timeline so they can be replayed and
+learned from. It is *not* a studio recorder. The bar is:
+
+> every stream anchored to the same clock (the system clock), and no captured
+> data lost — *not* "zero artifacts under any load".
+
+That ordering is deliberate, and it's why this is `ffmpeg -f dshow` + this filter
+rather than OBS. OBS records on its own internal monotonic clock and hides
+hiccups by running the whole pipeline a fixed amount behind real time — great for
+streaming, but then correlating its output back to wall‑clock‑stamped external
+logs means reverse‑engineering (drifting) clock offsets. Here, everything gets
+`-use_wallclock_as_timestamps` PTS — audio (this filter), `ddagrab` video, your
+event log — so it's all on `av_gettime()` with nothing to reconcile afterward.
+
+The cost: because timestamps are stamped at *receive* time, a downstream stall
+can't be silently absorbed by "being a bit behind" the way OBS does — it surfaces
+as a small timestamp jump, and `aresample=async` reconciling that jump can click.
+The filter's pump thread + ring buffer guarantee no audio is ever *lost* during
+such a stall (it's all still there, with monotonic timing), so for training data
+the occasional reconciliation artifact is acceptable. If you want fewer of them
+in a given environment, the levers (in rough order of effect):
+
+* **Run ffmpeg at high process priority** so it competes with a heavy game for
+  CPU — the analog of OBS's Advanced → Process Priority setting. PowerShell:
+  `Start-Process ffmpeg -ArgumentList ... -Priority High`; cmd: `start "" /high
+  ffmpeg ...`. (The *capture* side is already covered — the pump thread is
+  MMCSS‑scheduled — so this is about ffmpeg's own threads.)
+* **Run the game borderless‑windowed**, so `ddagrab` never loses its
+  Desktop‑Duplication surface on alt‑tab (no mode switch → no re‑acquire stall).
+* **Loosen `aresample`** — `min_hard_comp=0.1` clicks on any 100 ms wobble; bump
+  it (`0.5`, `1.0`) so small drift is corrected smoothly instead.
+* **Possibly:** split audio and video into separate ffmpeg processes — that makes
+  the audio immune to anything the video pipeline does. *Open question / TODO:*
+  it only helps if both ends land on the same clock reference. `-use_wallclock_as_timestamps`
+  covers the audio (it's an `-i` input), but `ddagrab` is a `-filter_complex`
+  source, not an `-i`, so the video's frame timestamps come from `ddagrab` itself
+  — needs verifying that those are on the same `av_gettime()` clock before relying
+  on cross‑process alignment. Untested.
 
 ## Known limitations / TODO
 
