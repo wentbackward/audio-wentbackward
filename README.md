@@ -1,0 +1,248 @@
+# audio_wentbackward
+
+A tiny Windows **virtual audio capture device** that records *whatever is playing
+on the current default output device* — the "what you hear" / "stereo mix" idea,
+but built specifically so command‑line tools like **ffmpeg** can grab it.
+
+It is **not** a kernel driver. It's a user‑mode DirectShow capture source filter
+(a COM DLL, `audio_wentbackward.dll`). Under the hood it uses **WASAPI loopback
+capture** on the default render endpoint — the same mechanism Audacity's "Windows
+WASAPI" host and OBS's "Desktop Audio" source use — and re‑exposes that as a
+DirectShow audio input device named **"Audio Wentbackward"**.
+
+Because it's user‑mode:
+
+* no Windows Driver Kit,
+* no test‑signing / `bcdedit`,
+* no reboot,
+* install/uninstall is just `regsvr32` (or `cmake --install`).
+
+The trade‑off: it shows up to **DirectShow‑aware apps** (ffmpeg `-f dshow`, OBS,
+VLC, GraphEdit, …) — **not** in the Windows Sound control panel as a recording
+device. For "record the desktop with ffmpeg", that's exactly what you want.
+
+---
+
+## Why this exists (ffmpeg has no WASAPI capture)
+
+FFmpeg on Windows has **no native loopback / WASAPI audio input** — its only
+built‑in audio capture device is DirectShow (`-f dshow -i audio="..."`), which
+enumerates DirectShow audio *sources*, not the render‑side WASAPI endpoints that
+"system audio" actually lives on. So out of the box `ffmpeg` simply cannot
+record desktop audio on Windows; you need *something* that presents the system
+mix as a DirectShow audio source. That's this filter.
+
+(There are older / hardware‑dependent ways to get the same effect — a sound
+card's "Stereo Mix" loopback input, or a full kernel‑mode virtual audio cable
+driver. This project deliberately takes the modern, driver‑free WASAPI loopback
+path instead.)
+
+---
+
+## Requirements
+
+* **Windows 10 or Windows 11** (x64). It's only been built/tested on 64‑bit; you
+  need a **64‑bit ffmpeg** (or other 64‑bit DirectShow app) to see the device,
+  since DirectShow can't load a 64‑bit filter into a 32‑bit process.
+* To build: Visual Studio 2019 or 2022 with the **Desktop development with C++**
+  workload (MSVC + the Windows SDK), **CMake ≥ 3.20** (the one bundled with VS
+  is fine), and **git** (used once, to fetch the DirectShow base classes).
+
+---
+
+## Build
+
+```powershell
+cd audio-wentbackward
+
+# 1. one-time: grab the DirectShow base classes ("strmbase") source.
+#    Microsoft removed the prebuilt lib from the SDK ages ago; this sparse-
+#    clones just the baseclasses folder into third_party/baseclasses.
+powershell -ExecutionPolicy Bypass -File bootstrap.ps1
+
+# 2. configure + build (x64)
+cmake -S . -B build -A x64
+cmake --build build --config Release
+```
+
+Outputs in `build\Release\`:
+
+* `audio_wentbackward.dll` — the filter.
+* `loopback_probe.exe` — a smoke test (see below).
+
+If you already have the DirectShow base classes somewhere (a WDK install, the
+`Windows-classic-samples` repo, an old Platform SDK), skip `bootstrap.ps1` and
+point CMake at it: `cmake -S . -B build -A x64 -DSTRMBASE_DIR=C:\path\to\baseclasses`.
+
+### Smoke test (no install needed)
+
+`loopback_probe.exe` `LoadLibrary`s the DLL, asks its class factory for the
+filter, and enumerates the output pin's media types — which is what opens the
+WASAPI loopback stream on the current default output device. A good run:
+
+```powershell
+cd build\Release
+.\loopback_probe.exe
+# OK: filter instance created.
+#   pin "Capture" (output)
+#   media type 0: PCM tag=1  48000 Hz  2 ch  16-bit  (block=4)
+# OK: output pin offers 1 media type(s); WASAPI loopback opened the default render endpoint.
+```
+
+(It doesn't exercise the streaming path — for that, install it and use ffmpeg.)
+
+---
+
+## Install / uninstall
+
+The DLL should live somewhere **stable** — COM stores the absolute path you
+register, so don't register it straight out of `build\` (a clean/rebuild or
+moving the repo would break it). Everything below puts it in
+`C:\Program Files\audio_wentbackward\` (alongside a copy of `uninstall.ps1`) and
+registers *that* copy.
+
+**If you grabbed a pre-built release zip** (no Visual Studio / CMake needed) —
+the zip contains `audio_wentbackward.dll`, `install.ps1`, `uninstall.ps1`.
+Extract it and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+`install.ps1` auto-elevates (UAC prompt), copies the DLL + `uninstall.ps1` into
+`%ProgramFiles%\audio_wentbackward\`, and `regsvr32`s it. (It also works from the
+source tree after a build — it'll find `build\Release\audio_wentbackward.dll`.)
+Override the location with `-Dest <dir>`; point at a specific DLL with `-Dll <path>`.
+
+**If you built from source**, the CMake install does the same thing:
+
+```powershell
+# from an ELEVATED prompt (writes to Program Files + HKLM):
+cmake --install build --config Release
+```
+
+Override the location with `-DCMAKE_INSTALL_PREFIX=...` at configure time.
+
+Either way, **uninstall** with the copy that now lives in the install folder
+(it auto-elevates too):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "C:\Program Files\audio_wentbackward\uninstall.ps1"
+# or by hand:  regsvr32 /u "C:\Program Files\audio_wentbackward\audio_wentbackward.dll"  ; then delete that folder
+```
+
+(If you'd previously registered the DLL from some *other* path, unregister
+*that* path: `regsvr32 /u "<old-path>\audio_wentbackward.dll"`.)
+
+---
+
+## Use it with ffmpeg
+
+Confirm it registered:
+
+```powershell
+ffmpeg -hide_banner -f dshow -list_devices true -i dummy
+```
+
+You should see, under *DirectShow audio devices*:
+
+```
+"Audio Wentbackward"
+```
+
+### Record desktop audio only
+
+```powershell
+ffmpeg -f dshow -i audio="Audio Wentbackward" -c:a aac out.m4a
+```
+
+### Record screen + desktop audio together
+
+```powershell
+ffmpeg -f gdigrab -framerate 30 -i desktop ^
+       -f dshow -i audio="Audio Wentbackward" ^
+       -c:v libx264 -preset veryfast -pix_fmt yuv420p ^
+       -c:a aac -b:a 192k ^
+       out.mp4
+```
+
+(Swap `gdigrab` for `ddagrab` if you want GPU‑accelerated capture, or add a
+webcam/mic as extra inputs and mix as usual.)
+
+It also just works in OBS ("Audio Input Capture" → *Audio Wentbackward*), VLC
+(`dshow://`), GraphEdit, etc.
+
+---
+
+## How it works (short version)
+
+* `WasapiLoopback` opens the default render endpoint with
+  `AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_SHAREMODE_SHARED`, reads the mix
+  format, converts every packet to 16‑bit PCM (same sample rate / channel
+  count), and buffers it.
+* WASAPI loopback delivers **nothing** while the system is silent, so the reader
+  keeps a QPC‑based clock and manufactures silence to keep the stream
+  continuous (otherwise ffmpeg's audio would freeze the moment nothing's
+  playing).
+* It registers an `IMMNotificationClient`; if you change the default playback
+  device, it transparently re‑opens the new one on the next read.
+* `LoopbackFilter` / `LoopbackStream` is a textbook `CSource` / `CSourceStream`
+  push source: one output pin, `MEDIATYPE_Audio` / `MEDIASUBTYPE_PCM`, samples
+  time‑stamped off a running frame counter.
+* `dll.cpp` registers the filter under `CLSID_AudioInputDeviceCategory` via
+  `IFilterMapper2::RegisterFilter`, which is what makes it show up in
+  `ffmpeg -f dshow -list_devices`.
+
+## Known limitations / TODO
+
+* No `IAMStreamConfig` yet, so `ffmpeg -list_options true` won't enumerate
+  formats — it just offers the default device format.
+* If you hot‑swap the default output device to one with a **different mix sample
+  rate** mid‑recording, the stream keeps emitting at the originally negotiated
+  rate (it will sound sped up / slowed down). Restart the capture after such a
+  switch. Same‑rate switches (the common case — almost everything is 48 kHz)
+  are seamless.
+* If there is **no** playback device at all when the graph starts, you get
+  permanent silence even if a device appears later — restart the capture.
+* It captures the *default* endpoint only (no per‑process or per‑device
+  selection).
+* Single output pin, no exclusive‑mode handling — it follows the shared mix.
+
+## Files
+
+```
+audio-wentbackward/
+  bootstrap.ps1            fetch DirectShow base classes -> third_party/baseclasses
+  install.ps1              copy the DLL to Program Files + regsvr32 it (auto-elevates; for release zips or post-build)
+  uninstall.ps1            unregister + remove the installed DLL (auto-elevates; also shipped inside the install folder)
+  CMakeLists.txt           builds strmbase (static) + audio_wentbackward.dll + loopback_probe.exe; install() copies+registers it
+  src/
+    guids.h                the filter's CLSID + friendly name  (regenerate the GUID if you fork it!)
+    WasapiLoopback.h/.cpp   WASAPI loopback capture of the default render endpoint
+    LoopbackFilter.h/.cpp   the DirectShow CSource filter + output pin
+    dll.cpp                 COM factory tables, DllMain, (un)registration + category
+    loopback.def            DLL exports
+  tools/
+    loopback_probe.cpp      registration-free smoke test (loads the DLL, opens the loopback stream)
+```
+
+(`build/` and `third_party/baseclasses/` are generated — they're in `.gitignore`.)
+
+## License
+
+Copyright © 2026 wentbackward.
+
+Licensed under the **Creative Commons Attribution-NonCommercial 4.0 International**
+license (`CC BY-NC-4.0`). You may share and adapt it, with attribution, for
+**non‑commercial** purposes. Full text: [`LICENSE`](LICENSE) ·
+<https://creativecommons.org/licenses/by-nc/4.0/>
+
+(Heads up: CC discourages using its licenses *for software* — they're written for
+creative works, not code, and don't address things like patent grants or linking.
+Noted here so future‑you / contributors know it's a deliberate choice.)
+
+The DirectShow base classes that `bootstrap.ps1` downloads into
+`third_party/baseclasses/` are Microsoft sample code from
+[`microsoft/Windows-classic-samples`](https://github.com/microsoft/Windows-classic-samples)
+(MIT license) — they're fetched at build time, not part of this repository, and
+keep their own license.

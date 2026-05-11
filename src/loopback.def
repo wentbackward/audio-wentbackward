@@ -1,0 +1,8 @@
+; Exports for the DirectShow filter DLL.
+; DllGetClassObject / DllCanUnloadNow come from the DirectShow base classes
+; (dllentry.cpp); DllRegisterServer / DllUnregisterServer are in dll.cpp.
+EXPORTS
+    DllGetClassObject   PRIVATE
+    DllCanUnloadNow     PRIVATE
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE
