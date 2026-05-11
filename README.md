@@ -169,6 +169,58 @@ ffmpeg -f gdigrab -framerate 30 -i desktop ^
 (Swap `gdigrab` for `ddagrab` if you want GPU‑accelerated capture, or add a
 webcam/mic as extra inputs and mix as usual.)
 
+### A/V sync (the `-itsoffset` you'll probably need)
+
+The loopback path has some inherent latency — the WASAPI shared‑mode mix buffer,
+this filter's own buffering, and ffmpeg's input queues — so when you mux it with
+screen capture the audio lands a fraction of a second late and you'll want a
+small negative `-itsoffset` on the dshow input, e.g.:
+
+```powershell
+ffmpeg ... -itsoffset -0.4 -f dshow -i "audio=Audio Wentbackward" ... ddagrab=0 ...
+```
+
+The exact value is system‑ and pipeline‑dependent (buffer sizes, screen‑capture
+method, encoder) — measure it once on your setup and reuse it. For reference, on
+one machine going from the Realtek "Stereo Mix" loopback input to this WASAPI
+loopback dropped the needed offset from about **‑0.75 s to ‑0.4 s** (the WASAPI
+engine mix is a shorter path than the codec's analog‑mixer loopback — and it's
+lighter on CPU too). To *measure* the offset precisely, this clapper‑board /
+flash technique works well: <https://www.youtube.com/watch?v=ucZl6vQ_8Uo>.
+
+### Full recipe: Intel GPU (QSV) screen + system‑audio capture
+
+GPU screen grab via `ddagrab`, scaled to 1920 wide with `vpp_qsv`, encoded with
+`h264_qsv`; generous input buffers so the odd hiccup doesn't drop frames/samples;
+`aresample=async` to soak up clock drift; and the measured `-itsoffset` to line
+up the audio. Set `$ITSOFFSET` to whatever you measured (e.g. `-0.4`):
+
+```powershell
+$ITSOFFSET = "-0.4"
+ffmpeg -hide_banner -y -loglevel info -init_hw_device d3d11va=d3d -init_hw_device qsv=q@d3d -filter_hw_device d3d -use_wallclock_as_timestamps 1 -thread_queue_size 2048 -rtbufsize 256M -itsoffset $ITSOFFSET -f dshow -i "audio=Audio Wentbackward" -thread_queue_size 2048 -filter_complex ddagrab=0:framerate=30,hwmap=derive_device=qsv,format=qsv,vpp_qsv=w=1920:h=-1[v] -map [v] -map 0:a -c:v h264_qsv -global_quality 20 -preset 7 -c:a aac -b:a 128k -af aresample=async=1000:min_hard_comp=0.100:first_pts=0 -fps_mode cfr -copyts -start_at_zero recording.mkv
+```
+
+What the less‑obvious bits do:
+
+* `-init_hw_device d3d11va=d3d` + `qsv=q@d3d` + `-filter_hw_device d3d` — set up a
+  D3D11 device and a QSV device derived from it, so `ddagrab`'s frames stay on the
+  GPU all the way into `vpp_qsv`/`h264_qsv` (no GPU↔CPU round trips).
+* `ddagrab=0:framerate=30,hwmap=derive_device=qsv,format=qsv,vpp_qsv=w=1920:h=-1` —
+  grab monitor 0 at 30 fps on the GPU, hand the surface to QSV, scale to 1920 wide
+  (height auto, keeping aspect, `-1` rounds to even).
+* `-thread_queue_size 2048` (on **each** input) + `-rtbufsize 256M` — bigger
+  capture queues so a momentary stall doesn't cause dropped frames or audio gaps.
+* `-itsoffset $ITSOFFSET` before the dshow input — shifts the audio earlier to
+  compensate for loopback latency (see the section above).
+* `-af aresample=async=1000:min_hard_comp=0.100:first_pts=0` — lets the resampler
+  stretch/squeeze audio (up to ~1000 samples/sec correction) to track the video
+  clock if they drift, instead of letting sync slowly slide.
+* `-use_wallclock_as_timestamps 1` ... `-fps_mode cfr -copyts -start_at_zero` —
+  stamp inputs off the wall clock, then emit constant‑frame‑rate video with a
+  clean zero‑based timeline in the output.
+* `.mkv` container — tolerant of the slightly irregular timing of live capture;
+  remux to `.mp4` afterward if you need that (`ffmpeg -i recording.mkv -c copy out.mp4`).
+
 It also just works in OBS ("Audio Input Capture" → *Audio Wentbackward*), VLC
 (`dshow://`), GraphEdit, etc.
 
@@ -195,8 +247,11 @@ It also just works in OBS ("Audio Input Capture" → *Audio Wentbackward*), VLC
 
 ## Known limitations / TODO
 
-* No `IAMStreamConfig` yet, so `ffmpeg -list_options true` won't enumerate
-  formats — it just offers the default device format.
+* The output pin exposes exactly **one** format (the render device's current mix
+  layout, as 16-bit PCM) via `IAMStreamConfig`. You can't ask it for a different
+  sample rate / channel count — it follows whatever the default endpoint's mix
+  format is. (It does report `PIN_CATEGORY_CAPTURE` via `IKsPropertySet`, which
+  modern ffmpeg's `dshow` demuxer requires of an audio capture device.)
 * If you hot‑swap the default output device to one with a **different mix sample
   rate** mid‑recording, the stream keeps emitting at the originally negotiated
   rate (it will sound sped up / slowed down). Restart the capture after such a

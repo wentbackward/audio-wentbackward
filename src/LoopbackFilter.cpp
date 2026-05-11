@@ -9,6 +9,17 @@
 
 #pragma comment(lib, "ole32.lib")
 
+// These normally come from <ks.h>/<ksproxy.h>; define them if streams.h didn't.
+#ifndef KSPROPERTY_SUPPORT_GET
+#define KSPROPERTY_SUPPORT_GET 0x00000001
+#endif
+#ifndef E_PROP_SET_UNSUPPORTED
+#define E_PROP_SET_UNSUPPORTED ((HRESULT)0x80070492L)
+#endif
+#ifndef E_PROP_ID_UNSUPPORTED
+#define E_PROP_ID_UNSUPPORTED  ((HRESULT)0x80070490L)
+#endif
+
 namespace {
 
 // NOTE: UNITS (== 10,000,000, the number of 100 ns ticks per second) comes from
@@ -172,5 +183,101 @@ HRESULT LoopbackStream::FillBuffer(IMediaSample* pSample) {
     pSample->SetTime(&start, &stop);
     pSample->SetSyncPoint(TRUE);
     pSample->SetDiscontinuity(FALSE);
+    return S_OK;
+}
+
+// ===========================================================================
+// IAMStreamConfig + IKsPropertySet on the output pin.
+//
+// ffmpeg's dshow demuxer (and OBS, GraphEdit, ...) expects an audio capture
+// device's output pin to (a) report PIN_CATEGORY_CAPTURE via IKsPropertySet and
+// (b) expose IAMStreamConfig. Without them ffmpeg says "Could not find output
+// pin from audio only capture device". We only ever produce one format, so the
+// IAMStreamConfig surface is essentially read-only.
+// ===========================================================================
+STDMETHODIMP LoopbackStream::NonDelegatingQueryInterface(REFIID riid, void** ppv) {
+    CheckPointer(ppv, E_POINTER);
+    if (riid == __uuidof(IAMStreamConfig))
+        return GetInterface(static_cast<IAMStreamConfig*>(this), ppv);
+    if (riid == __uuidof(IKsPropertySet))
+        return GetInterface(static_cast<IKsPropertySet*>(this), ppv);
+    return CSourceStream::NonDelegatingQueryInterface(riid, ppv);
+}
+
+STDMETHODIMP LoopbackStream::GetFormat(AM_MEDIA_TYPE** ppmt) {
+    CheckPointer(ppmt, E_POINTER);
+    *ppmt = nullptr;
+    CMediaType mt;
+    HRESULT hr = GetMediaType(&mt);
+    if (FAILED(hr)) return hr;
+    *ppmt = CreateMediaType(&mt);
+    return *ppmt ? S_OK : E_OUTOFMEMORY;
+}
+
+STDMETHODIMP LoopbackStream::SetFormat(AM_MEDIA_TYPE* pmt) {
+    CheckPointer(pmt, E_POINTER);
+    CMediaType requested(*pmt);
+    // We only ever offer one format; CheckMediaType accepts exactly that, so if
+    // it passes there's nothing to actually reconfigure.
+    if (CheckMediaType(&requested) != S_OK) return VFW_E_INVALIDMEDIATYPE;
+    return S_OK;
+}
+
+STDMETHODIMP LoopbackStream::GetNumberOfCapabilities(int* piCount, int* piSize) {
+    CheckPointer(piCount, E_POINTER);
+    CheckPointer(piSize, E_POINTER);
+    *piCount = 1;
+    *piSize  = sizeof(AUDIO_STREAM_CONFIG_CAPS);
+    return S_OK;
+}
+
+STDMETHODIMP LoopbackStream::GetStreamCaps(int iIndex, AM_MEDIA_TYPE** ppmt, BYTE* pSCC) {
+    CheckPointer(ppmt, E_POINTER);
+    CheckPointer(pSCC, E_POINTER);
+    *ppmt = nullptr;
+    if (iIndex < 0) return E_INVALIDARG;
+    if (iIndex > 0) return S_FALSE;            // only one capability
+
+    CMediaType mt;
+    HRESULT hr = GetMediaType(&mt);
+    if (FAILED(hr)) return hr;
+    const auto* wf = reinterpret_cast<const WAVEFORMATEX*>(mt.Format());
+    if (!wf) return E_FAIL;
+
+    *ppmt = CreateMediaType(&mt);
+    if (!*ppmt) return E_OUTOFMEMORY;
+
+    auto* caps = reinterpret_cast<AUDIO_STREAM_CONFIG_CAPS*>(pSCC);
+    ZeroMemory(caps, sizeof(*caps));
+    caps->guid                       = MEDIATYPE_Audio;
+    caps->MinimumChannels            = caps->MaximumChannels        = wf->nChannels;
+    caps->ChannelsGranularity        = 1;
+    caps->MinimumBitsPerSample       = caps->MaximumBitsPerSample   = wf->wBitsPerSample;
+    caps->BitsPerSampleGranularity   = 1;
+    caps->MinimumSampleFrequency     = caps->MaximumSampleFrequency = wf->nSamplesPerSec;
+    caps->SampleFrequencyGranularity = 1;
+    return S_OK;
+}
+
+STDMETHODIMP LoopbackStream::Set(REFGUID, DWORD, LPVOID, DWORD, LPVOID, DWORD) {
+    return E_NOTIMPL;             // we don't allow setting KS properties
+}
+
+STDMETHODIMP LoopbackStream::Get(REFGUID guidPropSet, DWORD dwPropID,
+                                 LPVOID /*pInstanceData*/, DWORD /*cbInstanceData*/,
+                                 LPVOID pPropData, DWORD cbPropData, DWORD* pcbReturned) {
+    if (guidPropSet != AMPROPSETID_Pin)         return E_PROP_SET_UNSUPPORTED;
+    if (dwPropID    != AMPROPERTY_PIN_CATEGORY)  return E_PROP_ID_UNSUPPORTED;
+    if (pcbReturned) *pcbReturned = sizeof(GUID);
+    if (pPropData == nullptr) return S_OK;                       // size-only query
+    if (cbPropData < sizeof(GUID)) return E_UNEXPECTED;
+    *reinterpret_cast<GUID*>(pPropData) = PIN_CATEGORY_CAPTURE;
+    return S_OK;
+}
+
+STDMETHODIMP LoopbackStream::QuerySupported(REFGUID guidPropSet, DWORD dwPropID, DWORD* pTypeSupport) {
+    if (guidPropSet != AMPROPSETID_Pin)         return E_PROP_SET_UNSUPPORTED;
+    if (dwPropID    != AMPROPERTY_PIN_CATEGORY)  return E_PROP_ID_UNSUPPORTED;
+    if (pTypeSupport) *pTypeSupport = KSPROPERTY_SUPPORT_GET;
     return S_OK;
 }
