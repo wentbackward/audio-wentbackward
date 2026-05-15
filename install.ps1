@@ -1,3 +1,4 @@
+#Requires -RunAsAdministrator
 # SPDX-License-Identifier: CC-BY-NC-4.0
 # Copyright (c) 2026 wentbackward
 #
@@ -19,17 +20,6 @@ param(
     [string]$Dest = (Join-Path $env:ProgramFiles 'audio_wentbackward')
 )
 $ErrorActionPreference = 'Stop'
-
-# --- elevate if needed -----------------------------------------------------
-$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)) {
-    Write-Host "Needs Administrator - re-launching with an elevation prompt..."
-    $a = @('-NoExit','-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$PSCommandPath`"",'-Dest',"`"$Dest`"")
-    if ($Dll) { $a += @('-Dll',"`"$Dll`"") }
-    try { Start-Process powershell -Verb RunAs -ArgumentList $a }
-    catch { Write-Warning "Elevation was declined. Re-run this from an elevated PowerShell prompt." }
-    return
-}
 
 # --- find the DLL ----------------------------------------------------------
 $here = Split-Path -Parent $PSCommandPath
