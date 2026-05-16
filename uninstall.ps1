@@ -4,9 +4,15 @@
 #
 # uninstall.ps1 - unregister and remove the "Audio Wentbackward" DirectShow filter.
 #
-# Re-launches itself elevated if needed. Safe to run from inside
-# C:\Program Files\audio_wentbackward\ (this is the copy install.ps1 leaves there).
+# Removes the registered filter and deletes installed files from
+# C:\Program Files\audio_wentbackward\.
 #
+# Safe to run from the install directory created by install.ps1.
+#
+# Requires an elevated PowerShell session.
+# Does not attempt to re-launch itself; run from an Administrator session before executing.
+#
+# Usage:
 #   powershell -ExecutionPolicy Bypass -File uninstall.ps1 [-Dll <path-to-audio_wentbackward.dll>]
 [CmdletBinding()]
 param(
