@@ -1,17 +1,21 @@
+#Requires -RunAsAdministrator
 # SPDX-License-Identifier: CC-BY-NC-4.0
 # Copyright (c) 2026 wentbackward
 #
 # install.ps1 - install + register the "Audio Wentbackward" DirectShow capture filter.
 #
 # Works two ways:
-#   * from a release zip: just put this next to audio_wentbackward.dll and run it
-#     (no Visual Studio / CMake needed), or
+#   * from a release zip: place this script next to audio_wentbackward.dll and run it
+#     (no Visual Studio or CMake required), or
 #   * from the source tree: run it after `cmake --build build --config Release`.
 #
-# It copies the DLL (and uninstall.ps1) into C:\Program Files\audio_wentbackward\
-# and runs regsvr32 on that copy, so the registration survives rebuilds / moves.
-# Re-launches itself elevated if you didn't start it as Administrator.
+# Copies the DLL (and uninstall.ps1) into C:\Program Files\audio_wentbackward\
+# and runs regsvr32 on that copy so registration survives rebuilds and moves.
 #
+# Requires an elevated PowerShell session.
+# Does not attempt to re-launch itself; run from an Administrator session before executing.
+#
+# Usage:
 #   powershell -ExecutionPolicy Bypass -File install.ps1 [-Dll <path>] [-Dest <dir>]
 [CmdletBinding()]
 param(
@@ -19,17 +23,6 @@ param(
     [string]$Dest = (Join-Path $env:ProgramFiles 'audio_wentbackward')
 )
 $ErrorActionPreference = 'Stop'
-
-# --- elevate if needed -----------------------------------------------------
-$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)) {
-    Write-Host "Needs Administrator - re-launching with an elevation prompt..."
-    $a = @('-NoExit','-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$PSCommandPath`"",'-Dest',"`"$Dest`"")
-    if ($Dll) { $a += @('-Dll',"`"$Dll`"") }
-    try { Start-Process powershell -Verb RunAs -ArgumentList $a }
-    catch { Write-Warning "Elevation was declined. Re-run this from an elevated PowerShell prompt." }
-    return
-}
 
 # --- find the DLL ----------------------------------------------------------
 $here = Split-Path -Parent $PSCommandPath
