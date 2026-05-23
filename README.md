@@ -109,15 +109,17 @@ registers *that* copy.
 
 **If you grabbed a pre-built release zip** (no Visual Studio / CMake needed) —
 the zip contains `audio_wentbackward.dll`, `install.ps1`, `uninstall.ps1`.
-Extract it and run:
+Extract it, then **open an elevated PowerShell session** (right-click PowerShell →
+"Run as Administrator") and run:
 
 ```powershell
+# from an elevated PowerShell session:
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-`install.ps1` auto-elevates (UAC prompt), copies the DLL + `uninstall.ps1` into
-`%ProgramFiles%\audio_wentbackward\`, and `regsvr32`s it. (It also works from the
-source tree after a build — it'll find `build\Release\audio_wentbackward.dll`.)
+`install.ps1` copies the DLL + `uninstall.ps1` into `%ProgramFiles%\audio_wentbackward\`
+and `regsvr32`s it. (It also works from the source tree after a build — it'll find
+`build\Release\audio_wentbackward.dll`.)
 Override the location with `-Dest <dir>`; point at a specific DLL with `-Dll <path>`.
 
 **If you built from source**, the CMake install does the same thing:
@@ -129,10 +131,11 @@ cmake --install build --config Release
 
 Override the location with `-DCMAKE_INSTALL_PREFIX=...` at configure time.
 
-Either way, **uninstall** with the copy that now lives in the install folder
-(it auto-elevates too):
+Either way, **uninstall** with the copy that now lives in the install folder —
+again from an **elevated PowerShell session**:
 
 ```powershell
+# from an elevated PowerShell session:
 powershell -ExecutionPolicy Bypass -File "C:\Program Files\audio_wentbackward\uninstall.ps1"
 # or by hand:  regsvr32 /u "C:\Program Files\audio_wentbackward\audio_wentbackward.dll"  ; then delete that folder
 ```
@@ -359,8 +362,8 @@ in a given environment, the levers (in rough order of effect):
 ```
 audio-wentbackward/
   bootstrap.ps1            fetch DirectShow base classes -> third_party/baseclasses
-  install.ps1              copy the DLL to Program Files + regsvr32 it (auto-elevates; for release zips or post-build)
-  uninstall.ps1            unregister + remove the installed DLL (auto-elevates; also shipped inside the install folder)
+  install.ps1              copy the DLL to Program Files + regsvr32 it (requires elevated session; for release zips or post-build)
+  uninstall.ps1            unregister + remove the installed DLL (requires elevated session; also shipped inside the install folder)
   CMakeLists.txt           builds strmbase (static) + audio_wentbackward.dll + loopback_probe.exe; install() copies+registers it
   src/
     guids.h                the filter's CLSID + friendly name  (regenerate the GUID if you fork it!)
